@@ -1,0 +1,23 @@
+{
+  "rules": {
+    "rooms": {
+      "$roomId": {
+        ".read": true,
+        ".write": true,
+        "participants": {
+          "$peerId": {
+            ".validate": "newData.hasChildren(['name', 'joinedAt'])"
+          }
+        },
+        "player": {
+          ".validate": "newData.hasChildren(['status', 'updatedAt'])"
+        },
+        "queue": {
+          "$songId": {
+            ".validate": "newData.hasChildren(['videoId', 'title', 'addedAt'])"
+          }
+        }
+      }
+    }
+  }
+}

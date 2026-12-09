@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KaraRoom — Hát Karaoke Online cùng bạn bè</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎤</text></svg>" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <!-- Toast thông báo -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- ===================== MÀN HÌNH SẢNH (LOBBY) ===================== -->
+  <main id="lobby-view" class="lobby-view">
+    <div class="lobby-bg-glow"></div>
+
+    <div class="lobby-container">
+      <header class="lobby-header">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">🎤</span>
+          <div>
+            <h1>KaraRoom</h1>
+            <p>Phòng Karaoke Online cùng bạn bè • Beat YouTube • Tối đa 3 người</p>
+          </div>
+        </div>
+      </header>
+
+      <!-- Banner cảnh báo nếu chưa cấu hình Firebase -->
+      <div id="config-warning" class="config-warning hidden">
+        <div class="config-warning-icon">⚠️</div>
+        <div class="config-warning-text">
+          <strong>Chưa cấu hình Firebase Realtime Database!</strong>
+          <p>
+            Hãy mở file <code>js/config.js</code> và điền <code>FIREBASE_CONFIG</code> từ project Firebase miễn phí của bạn
+            (xem hướng dẫn trong <code>DEPLOY_GUIDE.md</code>). Bạn vẫn có thể bấm
+            <strong>Chế độ thử nghiệm cục bộ</strong> bên dưới để test giao diện, Camera và nhạc YouTube trên 1 máy.
+          </p>
+        </div>
+      </div>
+
+      <div class="lobby-grid">
+        <!-- Cột trái: Preview Camera & Mic -->
+        <section class="card preview-card">
+          <div class="preview-video-wrap">
+            <video id="lobby-video" autoplay playsinline muted></video>
+            <div id="lobby-video-off" class="video-placeholder">
+              <div class="avatar-circle large" id="lobby-avatar">?</div>
+              <p id="lobby-media-status">Camera đang tắt hoặc chưa cấp quyền</p>
+            </div>
+            <div class="preview-controls">
+              <button id="lobby-toggle-mic" class="icon-btn active" type="button" title="Bật/Tắt Micro">
+                <span class="btn-icon">🎙️</span>
+                <span class="btn-label">Mic Bật</span>
+              </button>
+              <button id="lobby-toggle-cam" class="icon-btn active" type="button" title="Bật/Tắt Camera">
+                <span class="btn-icon">📷</span>
+                <span class="btn-label">Cam Bật</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="tip-box">
+            <span>🎧</span>
+            <p><strong>Mẹo hát hay:</strong> Nên đeo tai nghe để tránh vọng nhạc beat vào micro và bật <em>Chế độ Hát</em> trong phòng.</p>
+          </div>
+        </section>
+
+        <!-- Cột phải: Form Tạo / Vào phòng -->
+        <section class="card join-card">
+          <h2>Bắt đầu phòng hát</h2>
+
+          <div class="form-group">
+            <label for="display-name">Tên hiển thị của bạn</label>
+            <input
+              id="display-name"
+              type="text"
+              maxlength="24"
+              placeholder="Ví dụ: Minh, Linh, Tuấn..."
+              autocomplete="nickname"
+            />
+          </div>
+
+          <div class="action-divider">
+            <span>Tạo phòng mới</span>
+          </div>
+
+          <button id="btn-create-room" class="btn btn-primary btn-block" type="button">
+            ✨ Tạo phòng Karaoke mới
+          </button>
+
+          <div class="action-divider">
+            <span>Hoặc vào phòng có sẵn</span>
+          </div>
+
+          <form id="join-room-form" class="join-inline">
+            <input
+              id="room-code-input"
+              type="text"
+              maxlength="12"
+              placeholder="Nhập mã phòng (VD: KARA99)"
+              autocomplete="off"
+            />
+            <button id="btn-join-room" class="btn btn-secondary" type="submit">
+              Vào phòng
+            </button>
+          </form>
+
+          <button id="btn-demo-mode" class="btn btn-ghost btn-block hidden" type="button">
+            🧪 Mở chế độ thử nghiệm cục bộ (1 máy, không cần Firebase)
+          </button>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <!-- ===================== MÀN HÌNH PHÒNG HÁT (STAGE) ===================== -->
+  <div id="room-view" class="room-view hidden">
+    <!-- Topbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mini">🎤 KaraRoom</span>
+        <div class="room-badge" id="room-code-badge" title="Bấm để sao chép mã phòng">
+          <span class="room-badge-label">Phòng</span>
+          <strong id="room-code-display">------</strong>
+        </div>
+        <div class="member-counter" id="member-counter" title="Số người trong phòng (tối đa 3)">
+          <span class="dot online"></span>
+          <span id="member-count-text">1/3</span>
+        </div>
+        <span id="demo-badge" class="demo-badge hidden">Chế độ thử nghiệm</span>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-copy-link" class="btn btn-sm btn-secondary" type="button">
+          🔗 Copy link mời
+        </button>
+        <button id="btn-toggle-queue-mobile" class="btn btn-sm btn-secondary mobile-only" type="button">
+          🎶 Hàng chờ (<span id="queue-count-mobile">0</span>)
+        </button>
+        <button id="btn-leave-room" class="btn btn-sm btn-danger" type="button">
+          🚪 Rời phòng
+        </button>
+      </div>
+    </header>
+
+    <!-- Nội dung chính -->
+    <div class="stage-layout">
+      <!-- Khu vực sân khấu bên trái -->
+      <section class="stage-main">
+        <!-- Trình phát YouTube Beat -->
+        <div class="player-card">
+          <div class="youtube-wrapper">
+            <div id="youtube-player"></div>
+            <div id="player-empty-overlay" class="player-empty-overlay">
+              <div class="empty-icon">🎵</div>
+              <h3>Chưa có bài hát nào đang phát</h3>
+              <p>Dán link video karaoke YouTube vào ô <strong>Hàng chờ bài hát</strong> bên phải để cả phòng cùng hát!</p>
+            </div>
+            <!-- Overlay xin tương tác nếu trình duyệt chặn autoplay -->
+            <div id="autoplay-overlay" class="autoplay-overlay hidden">
+              <button id="btn-unlock-audio" class="btn btn-primary" type="button">
+                🔊 Bấm để đồng bộ & nghe nhạc beat
+              </button>
+            </div>
+          </div>
+
+          <!-- Thanh điều khiển đồng bộ YouTube -->
+          <div class="player-bar">
+            <div class="now-playing">
+              <span class="now-playing-label">Đang phát</span>
+              <div id="now-playing-title" class="now-playing-title">Chưa chọn bài hát</div>
+            </div>
+
+            <div class="player-actions">
+              <button id="btn-play-pause" class="btn btn-sm btn-primary" type="button" disabled>
+                ▶ Phát
+              </button>
+              <button id="btn-next-song" class="btn btn-sm btn-secondary" type="button" disabled>
+                ⏭ Qua bài
+              </button>
+              <button id="btn-resync" class="btn btn-sm btn-ghost" type="button" title="Đồng bộ lại thời gian nhạc với phòng">
+                🔄 Resync
+              </button>
+
+              <div class="volume-control" title="Âm lượng nhạc Beat YouTube (chỉ áp dụng trên máy bạn)">
+                <span>🎵</span>
+                <input id="yt-volume" type="range" min="0" max="100" value="35" />
+                <span id="yt-volume-val" class="vol-val">35%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Lưới Camera tối đa 3 người -->
+        <div class="cameras-section">
+          <div id="camera-grid" class="camera-grid" data-count="1">
+            <!-- Các ô camera được render động bởi app.js -->
+          </div>
+        </div>
+      </section>
+
+      <!-- Bảng Hàng chờ bài hát bên phải -->
+      <aside id="queue-sidebar" class="queue-sidebar">
+        <div class="queue-header">
+          <div>
+            <h3>🎶 Hàng chờ bài hát</h3>
+            <span class="queue-subtitle"><span id="queue-count">0</span> bài đang chờ</span>
+          </div>
+          <button id="btn-close-queue-mobile" class="icon-only-btn mobile-only" type="button" aria-label="Đóng hàng chờ">✕</button>
+        </div>
+
+        <form id="add-song-form" class="add-song-form">
+          <input
+            id="youtube-url-input"
+            type="text"
+            placeholder="Dán link YouTube beat karaoke..."
+            autocomplete="off"
+            required
+          />
+          <button id="btn-add-song" class="btn btn-primary btn-sm" type="submit">
+            + Thêm
+          </button>
+        </form>
+
+        <div class="queue-hint">
+          Hỗ trợ link <code>youtube.com/watch?v=...</code>, <code>youtu.be/...</code> hoặc <code>shorts</code>.
+        </div>
+
+        <ul id="queue-list" class="queue-list">
+          <li class="queue-empty">Hàng chờ đang trống. Hãy dán link YouTube đầu tiên!</li>
+        </ul>
+      </aside>
+    </div>
+
+    <!-- Thanh điều khiển đáy -->
+    <footer class="control-bar">
+      <button id="btn-toggle-mic" class="ctrl-btn active" type="button">
+        <span class="ctrl-icon">🎙️</span>
+        <span class="ctrl-text">Tắt Mic</span>
+      </button>
+
+      <button id="btn-toggle-cam" class="ctrl-btn active" type="button">
+        <span class="ctrl-icon">📷</span>
+        <span class="ctrl-text">Tắt Cam</span>
+      </button>
+
+      <button id="btn-music-mode" class="ctrl-btn" type="button" title="Tắt lọc ồn tự động của trình duyệt để hát tự nhiên hơn (nên đeo tai nghe)">
+        <span class="ctrl-icon">🎧</span>
+        <span class="ctrl-text">Chế độ Hát: Tắt</span>
+      </button>
+    </footer>
+  </div>
+
+  <!-- YouTube IFrame Player API -->
+  <script src="https://www.youtube.com/iframe_api"></script>
+  <!-- Ứng dụng chính (ES Modules) -->
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
