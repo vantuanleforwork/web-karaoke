@@ -62,9 +62,16 @@ const state = {
   hostId: "",
   participants: {},
   remoteStreams: new Map(),
+  screenShare: null,
+  remoteScreenStream: null,
+  lastPlayerUI: { hasVideo: false, isPlaying: false, title: "" },
   queue: [],
   playerState: null
 };
+
+function isMeHost() {
+  return state.demoMode || state.hostId === state.myPeerId;
+}
 
 const firebaseService = new FirebaseRoomService();
 
@@ -72,6 +79,15 @@ const webrtc = new WebRTCMesh({
   onRemoteStream: (peerId, stream) => {
     state.remoteStreams.set(peerId, stream);
     attachStreamToTile(peerId, stream);
+  },
+  onRemoteScreenStream: (_peerId, stream) => {
+    state.remoteScreenStream = stream;
+    if (!isMeHost()) {
+      attachSharedScreenStream(stream, false);
+    }
+  },
+  onScreenShareEnded: () => {
+    handleStopScreenShare();
   },
   onPeerDisconnected: (peerId) => {
     state.remoteStreams.delete(peerId);
@@ -93,16 +109,16 @@ const webrtc = new WebRTCMesh({
 const ytController = new YouTubeSyncController({
   elementId: "youtube-player",
   getServerNow: () => (state.demoMode ? Date.now() : firebaseService.now()),
-  isHost: () => state.demoMode || state.hostId === state.myPeerId,
+  isHost: () => isMeHost(),
   onLocalAction: (patch) => {
-    if (!state.playerState?.videoId) return;
+    if (!isMeHost() || !state.playerState?.videoId) return;
     pushPlayerState({
       ...state.playerState,
       ...patch
     });
   },
   onHeartbeat: ({ currentTime }) => {
-    if (state.demoMode || !state.playerState?.videoId) return;
+    if (state.demoMode || !isMeHost() || !state.playerState?.videoId) return;
     firebaseService.updatePlayerState({
       ...state.playerState,
       status: "playing",
@@ -110,21 +126,17 @@ const ytController = new YouTubeSyncController({
     }).catch(() => {});
   },
   onSongEnded: () => {
-    // Chỉ Host (hoặc Demo mode) tự động qua bài để tránh 3 máy cùng pop 3 bài
-    if (state.demoMode || state.hostId === state.myPeerId) {
+    // Chỉ Chủ phòng tự động qua bài để tránh nhiều máy cùng pop hàng chờ
+    if (isMeHost()) {
       playNextFromQueue();
     }
   },
   onAutoplayBlocked: (blocked) => {
     $("autoplay-overlay").classList.toggle("hidden", !blocked);
   },
-  onPlayerStateUI: ({ hasVideo, isPlaying, title }) => {
-    $("player-empty-overlay").classList.toggle("hidden", hasVideo);
-    $("now-playing-title").textContent = hasVideo ? title : "Chưa chọn bài hát";
-    const playBtn = $("btn-play-pause");
-    playBtn.disabled = !hasVideo;
-    playBtn.textContent = isPlaying ? "⏸ Tạm dừng" : "▶ Phát";
-    $("btn-next-song").disabled = !hasVideo && state.queue.length === 0;
+  onPlayerStateUI: (uiState) => {
+    state.lastPlayerUI = uiState;
+    updateStageAndHostUI();
   }
 });
 
@@ -298,9 +310,18 @@ async function enterOnlineRoom(roomCode, { createIfMissing }) {
         }
       }
 
+      const wasHost = state.hostId === state.myPeerId;
       state.participants = participants;
       state.hostId = meta?.hostId || "";
+      state.screenShare = meta?.screenShare || null;
 
+      if (!wasHost && state.hostId === state.myPeerId && prevIds.size > 0) {
+        showToast("Bạn hiện là Chủ phòng 👑 (có quyền điều khiển nhạc).", "info");
+      }
+
+      webrtc.setExpectedScreenStream(state.screenShare?.streamId || "");
+      updateStageAndHostUI();
+      renderQueue();
       renderCameraGrid();
       webrtc.syncPeers(newIds);
     });
@@ -342,11 +363,15 @@ function enterDemoRoom(name) {
   };
   state.queue = [];
   state.playerState = null;
+  state.screenShare = null;
+  state.remoteScreenStream = null;
+  state.lastPlayerUI = { hasVideo: false, isPlaying: false, title: "" };
 
   switchToRoomView();
   $("demo-badge").classList.remove("hidden");
   ytController.init();
   webrtc.start(state.myPeerId);
+  updateStageAndHostUI();
   renderCameraGrid();
   renderQueue();
   showToast("Đang chạy chế độ thử nghiệm cục bộ (chỉ 1 máy).", "info");
@@ -358,9 +383,13 @@ function switchToRoomView() {
   $("room-code-display").textContent = state.roomId;
   $("demo-badge").classList.toggle("hidden", !state.demoMode);
   syncRoomControlButtons();
+  updateStageAndHostUI();
 }
 
 async function leaveCurrentRoom() {
+  if (!state.demoMode && state.screenShare?.hostId === state.myPeerId) {
+    await firebaseService.setScreenShareState(null).catch(() => {});
+  }
   webrtc.disconnectAll();
   ytController.destroy();
 
@@ -372,8 +401,15 @@ async function leaveCurrentRoom() {
   state.hostId = "";
   state.participants = {};
   state.remoteStreams.clear();
+  state.screenShare = null;
+  state.remoteScreenStream = null;
+  state.lastPlayerUI = { hasVideo: false, isPlaying: false, title: "" };
   state.queue = [];
   state.playerState = null;
+
+  const sharedVideo = $("shared-screen-video");
+  sharedVideo.srcObject = null;
+  sharedVideo.classList.add("hidden");
 
   $("camera-grid").innerHTML = "";
   $("room-view").classList.add("hidden");
@@ -421,14 +457,24 @@ function bindRoomEvents() {
     $("queue-sidebar").classList.remove("open");
   });
 
-  // Unlock autoplay
+  // Unlock autoplay (cho cả YouTube và luồng Share Tab Beat)
   $("btn-unlock-audio").addEventListener("click", () => {
     $("autoplay-overlay").classList.add("hidden");
-    ytController.unlockPlayback();
+    if (state.screenShare?.streamId) {
+      const sharedVideo = $("shared-screen-video");
+      sharedVideo.muted = isMeHost();
+      sharedVideo.play().catch(() => {});
+    } else {
+      ytController.unlockPlayback();
+    }
   });
 
-  // Play / Pause đồng bộ
+  // Play / Pause đồng bộ (Chỉ Chủ phòng)
   $("btn-play-pause").addEventListener("click", () => {
+    if (!isMeHost()) {
+      showToast("Chỉ Chủ phòng mới có quyền tạm dừng / phát tiếp nhạc.", "warning");
+      return;
+    }
     if (!state.playerState?.videoId) return;
     const isPlaying = state.playerState.status === "playing";
     pushPlayerState({
@@ -438,22 +484,40 @@ function bindRoomEvents() {
     });
   });
 
-  // Qua bài tiếp theo
+  // Qua bài tiếp theo (Chỉ Chủ phòng)
   $("btn-next-song").addEventListener("click", () => {
+    if (!isMeHost()) {
+      showToast("Chỉ Chủ phòng mới có quyền chuyển bài.", "warning");
+      return;
+    }
     playNextFromQueue();
+  });
+
+  // Chủ phòng Share Tab Beat trực tiếp qua WebRTC
+  $("btn-share-tab").addEventListener("click", async () => {
+    if (!isMeHost()) return;
+    if (state.screenShare?.hostId === state.myPeerId) {
+      await handleStopScreenShare();
+    } else {
+      await handleStartScreenShare();
+    }
   });
 
   // Resync chủ động
   $("btn-resync").addEventListener("click", () => {
     ytController.forceResync();
-    showToast("Đã đồng bộ lại thời gian nhạc beat!", "info");
+    showToast("Đã đồng bộ lại thời gian nhạc beat với Chủ phòng!", "info");
   });
 
-  // Âm lượng YouTube (cục bộ)
+  // Âm lượng nhạc Beat (cục bộ cho cả YouTube và Share Tab)
   $("yt-volume").addEventListener("input", (e) => {
     const val = Number(e.target.value);
     $("yt-volume-val").textContent = `${val}%`;
     ytController.setVolume(val);
+    const sharedVideo = $("shared-screen-video");
+    if (!isMeHost()) {
+      sharedVideo.volume = val / 100;
+    }
     localStorage.setItem("kararoom_yt_volume", String(val));
   });
 
@@ -477,8 +541,8 @@ function bindRoomEvents() {
       const title = await fetchYouTubeTitle(videoId);
       input.value = "";
 
-      // Nếu chưa có bài nào đang phát -> phát luôn bài này
-      if (!state.playerState?.videoId) {
+      // Nếu chưa có bài nào đang phát và không đang Share Tab -> phát mở màn luôn
+      if (!state.playerState?.videoId && !state.screenShare?.streamId) {
         await pushPlayerState({
           videoId,
           title,
@@ -555,6 +619,142 @@ function syncRoomControlButtons() {
     : "Chế độ Hát: Tắt";
 }
 
+/* ===================== PHÂN QUYỀN CHỦ PHÒNG & SHARE TAB BEAT ===================== */
+
+async function handleStartScreenShare() {
+  try {
+    const { stream, streamId, hasAudio } = await webrtc.startScreenShare();
+
+    // Tạm dừng YouTube trong phòng nếu đang phát để không chồng tiếng
+    if (state.playerState?.videoId && state.playerState.status === "playing") {
+      await pushPlayerState({
+        ...state.playerState,
+        status: "paused",
+        currentTime: ytController.getCurrentTime()
+      });
+    }
+
+    const shareInfo = {
+      streamId,
+      hostId: state.myPeerId,
+      hostName: state.myName,
+      hasAudio
+    };
+
+    if (state.demoMode) {
+      state.screenShare = shareInfo;
+    } else {
+      await firebaseService.setScreenShareState(shareInfo);
+    }
+
+    attachSharedScreenStream(stream, true);
+    updateStageAndHostUI();
+
+    if (!hasAudio) {
+      showToast(
+        "Lưu ý: Bạn chưa tick 'Chia sẻ âm thanh tab' (Also share tab audio) nên bạn bè chỉ thấy hình, chưa nghe được nhạc!",
+        "warning"
+      );
+    } else {
+      showToast("Đang phát trực tiếp hình + nhạc từ Tab của bạn cho cả phòng!", "success");
+    }
+  } catch (err) {
+    if (err?.name !== "NotAllowedError") {
+      showToast(err.message || "Không thể chia sẻ Tab.", "error");
+    }
+  }
+}
+
+async function handleStopScreenShare() {
+  await webrtc.stopScreenShare({ notifyEnded: false });
+  if (state.demoMode) {
+    state.screenShare = null;
+  } else if (state.roomId) {
+    await firebaseService.setScreenShareState(null).catch(() => {});
+  }
+  state.remoteScreenStream = null;
+  updateStageAndHostUI();
+  showToast("Đã dừng chia sẻ Tab Beat.", "info");
+}
+
+function attachSharedScreenStream(stream, isLocalHost) {
+  const video = $("shared-screen-video");
+  if (video.srcObject !== stream) {
+    video.srcObject = stream;
+  }
+  if (isLocalHost) {
+    // Chủ phòng đã nghe trực tiếp trên tab gốc nên phải mute bản preview để không vọng đôi
+    video.muted = true;
+    video.play().catch(() => {});
+  } else {
+    video.muted = false;
+    video.volume = Number($("yt-volume").value) / 100;
+    video.play().catch(() => {
+      $("autoplay-overlay").classList.remove("hidden");
+    });
+  }
+}
+
+function updateStageAndHostUI() {
+  const amHost = isMeHost();
+  const sharing = Boolean(state.screenShare?.streamId);
+  const { hasVideo, isPlaying, title } = state.lastPlayerUI;
+
+  ytController.setScreenShareOverride(sharing);
+
+  // Badge gợi ý cho Khách
+  $("guest-control-hint").classList.toggle("hidden", amHost);
+
+  // Các nút điều khiển YouTube chỉ dành cho Chủ phòng (và ẩn khi đang Share Tab trực tiếp)
+  const playBtn = $("btn-play-pause");
+  const nextBtn = $("btn-next-song");
+  playBtn.classList.toggle("hidden", !amHost || sharing);
+  nextBtn.classList.toggle("hidden", !amHost || sharing);
+  playBtn.disabled = !hasVideo;
+  playBtn.textContent = isPlaying ? "⏸ Tạm dừng" : "▶ Phát";
+  nextBtn.disabled = !hasVideo && state.queue.length === 0;
+
+  // Nút Resync chỉ cần khi dùng YouTube đồng bộ
+  $("btn-resync").classList.toggle("hidden", sharing);
+
+  // Nút Share Tab Beat chỉ hiện cho Chủ phòng trên trình duyệt hỗ trợ getDisplayMedia
+  const shareBtn = $("btn-share-tab");
+  const canShare = amHost && webrtc.canScreenShare();
+  shareBtn.classList.toggle("hidden", !canShare);
+  const amSharing = sharing && state.screenShare?.hostId === state.myPeerId;
+  shareBtn.classList.toggle("sharing", amSharing);
+  shareBtn.textContent = amSharing ? "⏹ Dừng Share Tab" : "🖥️ Share Tab Beat";
+
+  // Khung sân khấu chính
+  const sharedVideo = $("shared-screen-video");
+  const shareBadge = $("screen-share-badge");
+
+  if (sharing) {
+    $("player-empty-overlay").classList.add("hidden");
+    sharedVideo.classList.remove("hidden");
+    shareBadge.classList.remove("hidden");
+    const hostName = state.screenShare.hostName || "Chủ phòng";
+    shareBadge.textContent = `🖥️ Trực tiếp Tab Beat từ ${hostName}`;
+    $("now-playing-label").textContent = "Trực tiếp Tab Beat";
+    $("now-playing-title").textContent = `Màn hình & nhạc từ ${hostName}`;
+
+    if (amSharing && webrtc.screenStream) {
+      attachSharedScreenStream(webrtc.screenStream, true);
+    } else if (!amSharing && state.remoteScreenStream) {
+      attachSharedScreenStream(state.remoteScreenStream, false);
+    }
+  } else {
+    sharedVideo.classList.add("hidden");
+    if (sharedVideo.srcObject) {
+      sharedVideo.srcObject = null;
+    }
+    shareBadge.classList.add("hidden");
+    $("player-empty-overlay").classList.toggle("hidden", hasVideo);
+    $("now-playing-label").textContent = "Đang phát";
+    $("now-playing-title").textContent = hasVideo ? title : "Chưa chọn bài hát";
+  }
+}
+
 /* ===================== ĐỒNG BỘ PLAYER & QUEUE ===================== */
 
 async function pushPlayerState(nextState) {
@@ -613,6 +813,7 @@ async function playNextFromQueue() {
 function renderQueue() {
   const listEl = $("queue-list");
   const count = state.queue.length;
+  const amHost = isMeHost();
   $("queue-count").textContent = String(count);
   $("queue-count-mobile").textContent = String(count);
   $("btn-next-song").disabled = !state.playerState?.videoId && count === 0;
@@ -648,29 +849,39 @@ function renderQueue() {
     const actions = document.createElement("div");
     actions.className = "queue-item-actions";
 
-    const playNowBtn = document.createElement("button");
-    playNowBtn.className = "mini-btn";
-    playNowBtn.type = "button";
-    playNowBtn.title = "Phát ngay bài này";
-    playNowBtn.textContent = "▶";
-    playNowBtn.addEventListener("click", async () => {
-      await removeSongFromQueue(song.id);
-      await pushPlayerState({
-        videoId: song.videoId,
-        title: song.title,
-        status: "playing",
-        currentTime: 0
+    // Chỉ Chủ phòng mới có nút Phát ngay đè lên bài đang hát
+    if (amHost) {
+      const playNowBtn = document.createElement("button");
+      playNowBtn.className = "mini-btn";
+      playNowBtn.type = "button";
+      playNowBtn.title = "Phát ngay bài này";
+      playNowBtn.textContent = "▶";
+      playNowBtn.addEventListener("click", async () => {
+        if (state.screenShare?.hostId === state.myPeerId) {
+          await handleStopScreenShare();
+        }
+        await removeSongFromQueue(song.id);
+        await pushPlayerState({
+          videoId: song.videoId,
+          title: song.title,
+          status: "playing",
+          currentTime: 0
+        });
       });
-    });
+      actions.appendChild(playNowBtn);
+    }
 
-    const delBtn = document.createElement("button");
-    delBtn.className = "mini-btn del";
-    delBtn.type = "button";
-    delBtn.title = "Xóa khỏi hàng chờ";
-    delBtn.textContent = "✕";
-    delBtn.addEventListener("click", () => removeSongFromQueue(song.id));
+    // Chủ phòng hoặc chính người thêm bài được xóa bài trong hàng chờ
+    if (amHost || song.addedBy === state.myName) {
+      const delBtn = document.createElement("button");
+      delBtn.className = "mini-btn del";
+      delBtn.type = "button";
+      delBtn.title = "Xóa khỏi hàng chờ";
+      delBtn.textContent = "✕";
+      delBtn.addEventListener("click", () => removeSongFromQueue(song.id));
+      actions.appendChild(delBtn);
+    }
 
-    actions.append(playNowBtn, delBtn);
     li.append(img, info, actions);
     listEl.appendChild(li);
   }

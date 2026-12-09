@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/style.css" />
+  <link rel="stylesheet" href="css/style.css?v=3" />
 </head>
 <body>
   <!-- Toast thông báo -->
@@ -155,10 +155,14 @@
         <div class="player-card">
           <div class="youtube-wrapper">
             <div id="youtube-player"></div>
+            <video id="shared-screen-video" class="shared-screen-video hidden" autoplay playsinline></video>
+            <div id="screen-share-badge" class="screen-share-badge hidden">
+              🖥️ Trực tiếp Tab Beat từ Chủ phòng
+            </div>
             <div id="player-empty-overlay" class="player-empty-overlay">
               <div class="empty-icon">🎵</div>
               <h3>Chưa có bài hát nào đang phát</h3>
-              <p>Dán link video karaoke YouTube vào ô <strong>Hàng chờ bài hát</strong> bên phải để cả phòng cùng hát!</p>
+              <p>Dán link video karaoke YouTube vào ô <strong>Hàng chờ bài hát</strong> bên phải, hoặc Chủ phòng bấm <strong>🖥️ Share Tab Beat</strong> trên máy tính!</p>
             </div>
             <!-- Overlay xin tương tác nếu trình duyệt chặn autoplay -->
             <div id="autoplay-overlay" class="autoplay-overlay hidden">
@@ -171,22 +175,28 @@
           <!-- Thanh điều khiển đồng bộ YouTube -->
           <div class="player-bar">
             <div class="now-playing">
-              <span class="now-playing-label">Đang phát</span>
+              <span class="now-playing-label" id="now-playing-label">Đang phát</span>
               <div id="now-playing-title" class="now-playing-title">Chưa chọn bài hát</div>
             </div>
 
             <div class="player-actions">
+              <span id="guest-control-hint" class="guest-control-hint hidden" title="Chỉ Chủ phòng mới có quyền Tạm dừng / Qua bài để tránh lệch nhịp">
+                👑 Chủ phòng điều khiển
+              </span>
               <button id="btn-play-pause" class="btn btn-sm btn-primary" type="button" disabled>
                 ▶ Phát
               </button>
               <button id="btn-next-song" class="btn btn-sm btn-secondary" type="button" disabled>
                 ⏭ Qua bài
               </button>
-              <button id="btn-resync" class="btn btn-sm btn-ghost" type="button" title="Đồng bộ lại thời gian nhạc với phòng">
+              <button id="btn-share-tab" class="btn btn-sm btn-cyan hidden" type="button" title="Chia sẻ trực tiếp hình + âm thanh từ 1 tab trình duyệt trên PC của Chủ phòng">
+                🖥️ Share Tab Beat
+              </button>
+              <button id="btn-resync" class="btn btn-sm btn-ghost" type="button" title="Đồng bộ lại thời gian nhạc với Chủ phòng">
                 🔄 Resync
               </button>
 
-              <div class="volume-control" title="Âm lượng nhạc Beat YouTube (chỉ áp dụng trên máy bạn)">
+              <div class="volume-control" title="Âm lượng nhạc Beat (chỉ áp dụng trên máy bạn)">
                 <span>🎵</span>
                 <input id="yt-volume" type="range" min="0" max="100" value="35" />
                 <span id="yt-volume-val" class="vol-val">35%</span>
@@ -258,6 +268,6 @@
   <!-- YouTube IFrame Player API -->
   <script src="https://www.youtube.com/iframe_api"></script>
   <!-- Ứng dụng chính (ES Modules) -->
-  <script type="module" src="js/app.js"></script>
+  <script type="module" src="js/app.js?v=3"></script>
 </body>
 </html>

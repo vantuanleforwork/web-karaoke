@@ -91,6 +91,8 @@ export class YouTubeSyncController {
     this._pendingState = null;
     this._autoplayTimer = null;
     this._syncTimer = null;
+    this._lastHeartbeatAt = 0;
+    this.screenShareActive = false;
   }
 
   /**
@@ -160,13 +162,39 @@ export class YouTubeSyncController {
   }
 
   /**
+   * Tạm dừng YouTube cục bộ khi Chủ phòng đang phát trực tiếp qua Share Tab Beat
+   */
+  setScreenShareOverride(active) {
+    const next = Boolean(active);
+    if (this.screenShareActive === next) return;
+    this.screenShareActive = next;
+
+    if (next) {
+      if (this.isReady && this.player) {
+        this._setRateSafe(1);
+        this._suppress(1000);
+        this.player.pauseVideo();
+      }
+      this.onAutoplayBlocked?.(false);
+    } else if (this.lastRemoteState) {
+      this.applyRemoteState(this.lastRemoteState);
+    }
+  }
+
+  /**
    * Áp dụng trạng thái nhận được từ phòng (Firebase hoặc Demo)
    */
   applyRemoteState(state) {
     this.lastRemoteState = state;
+
+    if (this.screenShareActive) {
+      return;
+    }
+
     if (!state || !state.videoId) {
       this.currentVideoId = "";
       if (this.isReady && this.player) {
+        this._setRateSafe(1);
         this._suppress(800);
         this.player.stopVideo();
       }
@@ -186,6 +214,7 @@ export class YouTubeSyncController {
 
     if (isNewVideo) {
       this.currentVideoId = state.videoId;
+      this._setRateSafe(1);
       if (state.status === "playing") {
         this.player.loadVideoById({ videoId: state.videoId, startSeconds: expectedTime });
         this._checkAutoplayBlocked();
@@ -196,17 +225,23 @@ export class YouTubeSyncController {
       const localTime = this.getCurrentTime();
       const drift = Math.abs(localTime - expectedTime);
 
-      // Chỉ tua khi độ lệch > 0.6 giây để khớp nhịp tốt hơn
-      if (drift > 0.6) {
-        this.player.seekTo(expectedTime + 0.15, true);
-      }
-
       if (state.status === "playing") {
         if (!this.isPlaying()) {
+          if (drift > 0.35) {
+            this.player.seekTo(expectedTime + 0.12, true);
+          }
           this.player.playVideo();
           this._checkAutoplayBlocked();
+        } else if (drift > 1.5) {
+          // Chỉ seek cứng khi lệch > 1.5s; lệch nhỏ sẽ được _startSyncLoop kéo mượt bằng playbackRate
+          this._setRateSafe(1);
+          this.player.seekTo(expectedTime + 0.12, true);
         }
       } else if (state.status === "paused") {
+        this._setRateSafe(1);
+        if (drift > 0.35) {
+          this.player.seekTo(expectedTime, true);
+        }
         if (this.isPlaying()) {
           this.player.pauseVideo();
         }
@@ -224,10 +259,12 @@ export class YouTubeSyncController {
    * Chủ động đồng bộ lại ngay với trạng thái gần nhất
    */
   forceResync() {
+    if (this.screenShareActive) return;
     if (!this.lastRemoteState || !this.lastRemoteState.videoId || !this.isReady) return;
     const expectedTime = this._computeExpectedTime(this.lastRemoteState);
+    this._setRateSafe(1);
     this._suppress(1200);
-    this.player.seekTo(expectedTime + 0.15, true);
+    this.player.seekTo(expectedTime + 0.12, true);
     if (this.lastRemoteState.status === "playing") {
       this.player.playVideo();
     } else {
@@ -254,27 +291,58 @@ export class YouTubeSyncController {
     this.isReady = false;
     this.currentVideoId = "";
     this.lastRemoteState = null;
+    this.screenShareActive = false;
+  }
+
+  _setRateSafe(rate) {
+    if (!this.isReady || !this.player || typeof this.player.getPlaybackRate !== "function") return;
+    try {
+      if (this.player.getPlaybackRate() !== rate) {
+        this.player.setPlaybackRate(rate);
+      }
+    } catch {}
   }
 
   _startSyncLoop() {
     clearInterval(this._syncTimer);
     this._syncTimer = setInterval(() => {
+      if (this.screenShareActive) return;
       if (!this.isReady || !this.currentVideoId || !this.lastRemoteState) return;
-      if (this.lastRemoteState.status !== "playing") return;
-      if (!this.isPlaying()) return;
+      if (this.lastRemoteState.status !== "playing" || !this.isPlaying()) {
+        this._setRateSafe(1);
+        return;
+      }
 
       if (this.isHost()) {
-        // Chủ phòng gửi nhịp thời gian thực mỗi 2.5s để các máy khác bù trễ sau khi buffer
-        this.onHeartbeat?.({ currentTime: this.getCurrentTime() });
+        this._setRateSafe(1);
+        // Chủ phòng gửi nhịp thời gian thực mỗi 2s
+        const now = Date.now();
+        if (now - this._lastHeartbeatAt >= 2000) {
+          this._lastHeartbeatAt = now;
+          this.onHeartbeat?.({ currentTime: this.getCurrentTime() });
+        }
       } else {
+        // Máy khách: điều chỉnh mượt bằng playbackRate (0.75x / 1.25x) tránh khựng tiếng do seekTo
         const expectedTime = this._computeExpectedTime(this.lastRemoteState);
-        const drift = Math.abs(this.getCurrentTime() - expectedTime);
-        if (drift > 0.6) {
+        const diff = expectedTime - this.getCurrentTime();
+        const absDiff = Math.abs(diff);
+
+        if (absDiff > 1.5) {
+          this._setRateSafe(1);
           this._suppress(1200);
-          this.player.seekTo(expectedTime + 0.15, true);
+          this.player.seekTo(expectedTime + 0.12, true);
+        } else if (diff > 0.22) {
+          // Đang chậm hơn Chủ phòng -> tăng nhẹ tốc độ để lướt kịp
+          this._setRateSafe(1.25);
+        } else if (diff < -0.22) {
+          // Đang nhanh hơn Chủ phòng -> giảm nhẹ tốc độ để chờ
+          this._setRateSafe(0.75);
+        } else if (absDiff <= 0.1) {
+          // Đã khớp nhịp (< 100ms) -> trả về tốc độ chuẩn 1.0x
+          this._setRateSafe(1);
         }
       }
-    }, 2500);
+    }, 600);
   }
 
   _computeExpectedTime(state) {
@@ -324,7 +392,16 @@ export class YouTubeSyncController {
       return;
     }
 
-    if (!this.currentVideoId) return;
+    if (!this.currentVideoId || this.screenShareActive) return;
+
+    // Chỉ Chủ phòng mới được phát lệnh Play/Pause/Tua lên phòng
+    if (!this.isHost()) {
+      if (code === YTState.PLAYING && this.lastRemoteState?.status === "playing") {
+        // Khách vừa bấm vào video để mở khóa âm thanh -> tự kéo khớp với Chủ phòng
+        this.forceResync();
+      }
+      return;
+    }
 
     if (code === YTState.PLAYING) {
       this.onLocalAction?.({

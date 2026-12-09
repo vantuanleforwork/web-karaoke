@@ -223,8 +223,16 @@ export class FirebaseRoomService {
           (a, b) => (latestParticipants[a].joinedAt || 0) - (latestParticipants[b].joinedAt || 0)
         );
         if (sorted[0] === this.peerId) {
-          update(metaRef, { hostId: this.peerId }).catch(() => {});
+          update(metaRef, { hostId: this.peerId, screenShare: null }).catch(() => {});
         }
+      }
+      // Nếu người đang share tab đã rời phòng, dọn trạng thái screenShare
+      if (
+        latestMeta?.screenShare?.hostId &&
+        !latestParticipants[latestMeta.screenShare.hostId] &&
+        latestMeta?.hostId === this.peerId
+      ) {
+        update(metaRef, { screenShare: null }).catch(() => {});
       }
       callback(latestParticipants, latestMeta);
     };
@@ -240,6 +248,25 @@ export class FirebaseRoomService {
     });
 
     this._unsubs.push(unsub1, unsub2);
+  }
+
+  /**
+   * Cập nhật trạng thái Chủ phòng đang Share Tab Beat trực tiếp
+   */
+  async setScreenShareState(screenShare) {
+    if (!this.roomId || !this.peerId) return;
+    const shareRef = ref(this.db, `rooms/${this.roomId}/meta/screenShare`);
+    if (screenShare) {
+      await set(shareRef, {
+        ...screenShare,
+        hostId: this.peerId,
+        updatedAt: this.now()
+      });
+      await onDisconnect(shareRef).remove();
+    } else {
+      await onDisconnect(shareRef).cancel().catch(() => {});
+      await remove(shareRef);
+    }
   }
 
   /**

@@ -10,12 +10,16 @@ import { ICE_SERVERS } from "./config.js";
 export class WebRTCMesh {
   constructor({
     onRemoteStream,
+    onRemoteScreenStream,
+    onScreenShareEnded,
     onPeerDisconnected,
     onSpeakingChange,
     onSendSignal,
     onError
   }) {
     this.onRemoteStream = onRemoteStream;
+    this.onRemoteScreenStream = onRemoteScreenStream;
+    this.onScreenShareEnded = onScreenShareEnded;
     this.onPeerDisconnected = onPeerDisconnected;
     this.onSpeakingChange = onSpeakingChange;
     this.onSendSignal = onSendSignal;
@@ -23,6 +27,8 @@ export class WebRTCMesh {
 
     this.myPeerId = null;
     this.localStream = null;
+    this.screenStream = null;
+    this.expectedScreenStreamId = "";
     this.micEnabled = true;
     this.camEnabled = true;
     this.musicMode = false;
@@ -31,11 +37,23 @@ export class WebRTCMesh {
     this.peers = new Map();
     /** @type {Map<string, RTCIceCandidateInit[]>} */
     this.pendingCandidates = new Map();
+    /** @type {Map<string, boolean>} */
+    this.makingOffer = new Map();
+    /** @type {Map<string, RTCRtpSender[]>} */
+    this.screenSenders = new Map();
+    /** @type {Map<string, Map<string, MediaStream>>} */
+    this.remotePeerStreams = new Map();
 
     // Audio level meter (VAD)
     this.audioCtx = null;
     this.analysers = new Map();
     this.vadTimer = null;
+  }
+
+  canScreenShare() {
+    return Boolean(
+      navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === "function"
+    );
   }
 
   /**
@@ -144,9 +162,12 @@ export class WebRTCMesh {
       }
       this.localStream.addTrack(newTrack);
 
-      // Thay thế track đang gửi trên mọi kết nối WebRTC hiện có
-      for (const pc of this.peers.values()) {
-        const sender = pc.getSenders().find((s) => s.track && s.track.kind === "audio");
+      // Thay thế track mic đang gửi trên mọi kết nối WebRTC hiện có (không đụng tới track nhạc Share Tab)
+      for (const [peerId, pc] of this.peers.entries()) {
+        const screenSet = new Set(this.screenSenders.get(peerId) || []);
+        const sender = pc
+          .getSenders()
+          .find((s) => s.track && s.track.kind === "audio" && !screenSet.has(s));
         if (sender) {
           await sender.replaceTrack(newTrack);
         }
@@ -170,6 +191,128 @@ export class WebRTCMesh {
     }
     for (const track of this.localStream.getVideoTracks()) {
       track.enabled = this.camEnabled;
+    }
+  }
+
+  /**
+   * Bắt đầu chia sẻ Tab trình duyệt (kèm âm thanh) từ máy Chủ phòng
+   */
+  async startScreenShare() {
+    if (!this.canScreenShare()) {
+      throw new Error("Trình duyệt trên thiết bị này không hỗ trợ chia sẻ Tab kèm âm thanh (chỉ hỗ trợ PC/Laptop).");
+    }
+
+    await this.stopScreenShare({ notifyEnded: false });
+
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        width: { ideal: 1280, max: 1920 },
+        height: { ideal: 720, max: 1080 },
+        frameRate: { ideal: 24, max: 30 }
+      },
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false
+      }
+    });
+
+    this.screenStream = stream;
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack) {
+      videoTrack.onended = () => {
+        this.stopScreenShare({ notifyEnded: true });
+      };
+    }
+
+    // Gắn luồng Share Tab vào mọi kết nối P2P hiện tại và thương lượng lại (renegotiate)
+    for (const [peerId, pc] of this.peers.entries()) {
+      this._attachScreenTracksToPeer(peerId, pc);
+      await this._sendOffer(peerId, pc);
+    }
+
+    return {
+      stream,
+      streamId: stream.id,
+      hasAudio: stream.getAudioTracks().length > 0
+    };
+  }
+
+  /**
+   * Dừng chia sẻ Tab Beat
+   */
+  async stopScreenShare({ notifyEnded = false } = {}) {
+    if (!this.screenStream) return;
+
+    const oldStream = this.screenStream;
+    this.screenStream = null;
+
+    for (const track of oldStream.getTracks()) {
+      track.onended = null;
+      track.stop();
+    }
+
+    for (const [peerId, pc] of this.peers.entries()) {
+      const senders = this.screenSenders.get(peerId) || [];
+      for (const sender of senders) {
+        try {
+          pc.removeTrack(sender);
+        } catch {}
+      }
+      this.screenSenders.delete(peerId);
+      await this._sendOffer(peerId, pc);
+    }
+
+    if (notifyEnded) {
+      this.onScreenShareEnded?.();
+    }
+  }
+
+  /**
+   * Cập nhật ID của luồng Screen Share đang phát trong phòng (từ Firebase meta)
+   */
+  setExpectedScreenStream(streamId) {
+    this.expectedScreenStreamId = streamId || "";
+    for (const peerId of this.remotePeerStreams.keys()) {
+      this._routeRemoteStreams(peerId);
+    }
+  }
+
+  _attachScreenTracksToPeer(peerId, pc) {
+    if (!this.screenStream) return;
+    const senders = [];
+    for (const track of this.screenStream.getTracks()) {
+      const sender = pc.addTrack(track, this.screenStream);
+      senders.push(sender);
+      if (track.kind === "video") {
+        try {
+          const params = sender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) {
+            params.encodings = [{}];
+          }
+          // Cho phép bitrate cao hơn (1.5 Mbps) cho màn hình chữ karaoke rõ nét
+          params.encodings[0].maxBitrate = 1500000;
+          sender.setParameters(params).catch(() => {});
+        } catch {}
+      }
+    }
+    this.screenSenders.set(peerId, senders);
+  }
+
+  async _sendOffer(remotePeerId, pc) {
+    try {
+      this.makingOffer.set(remotePeerId, true);
+      const offer = await pc.createOffer();
+      offer.sdp = this._tuneOpusLowLatency(offer.sdp);
+      await pc.setLocalDescription(offer);
+      await this.onSendSignal(remotePeerId, {
+        type: "offer",
+        sdp: pc.localDescription.toJSON()
+      });
+    } catch (err) {
+      console.warn(`Lỗi gửi offer tới ${remotePeerId}:`, err);
+    } finally {
+      this.makingOffer.set(remotePeerId, false);
     }
   }
 
@@ -222,6 +365,16 @@ export class WebRTCMesh {
 
     try {
       if (type === "offer") {
+        // Xử lý đụng độ Offer (Perfect Negotiation) khi renegotiate Share Tab
+        const isPolite = this.myPeerId < from;
+        const offerCollision = this.makingOffer.get(from) || pc.signalingState !== "stable";
+        if (offerCollision) {
+          if (!isPolite) {
+            return;
+          }
+          await pc.setLocalDescription({ type: "rollback" });
+        }
+
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
         await this._flushPendingCandidates(from, pc);
         const answer = await pc.createAnswer();
@@ -254,6 +407,7 @@ export class WebRTCMesh {
     const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     this.peers.set(remotePeerId, pc);
     this.pendingCandidates.set(remotePeerId, []);
+    this.remotePeerStreams.set(remotePeerId, new Map());
 
     // Gắn toàn bộ track Cam/Mic cục bộ vào kết nối
     if (this.localStream) {
@@ -270,61 +424,7 @@ export class WebRTCMesh {
       pc.addTransceiver("video", { direction: "recvonly" });
     }
 
-    const remoteStream = new MediaStream();
-
-    pc.ontrack = (event) => {
-      // Giảm bộ đệm phát âm thanh xuống mức tối thiểu để tiếng mic ít trễ nhất
-      if (event.receiver && "playoutDelayHint" in event.receiver) {
-        try {
-          event.receiver.playoutDelayHint = 0;
-        } catch {}
-      }
-
-      if (event.streams && event.streams[0]) {
-        for (const track of event.streams[0].getTracks()) {
-          if (!remoteStream.getTracks().some((t) => t.id === track.id)) {
-            remoteStream.addTrack(track);
-          }
-        }
-      } else if (event.track) {
-        remoteStream.addTrack(event.track);
-      }
-
-      if (remoteStream.getAudioTracks().length > 0) {
-        this._attachAnalyser(remotePeerId, remoteStream);
-      }
-      this.onRemoteStream?.(remotePeerId, remoteStream);
-    };
-
-    pc.onicecandidate = (event) => {
-      if (event.candidate) {
-        this.onSendSignal(remotePeerId, {
-          type: "candidate",
-          candidate: event.candidate.toJSON()
-        });
-      }
-    };
-
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
-        // Nếu rớt kết nối tạm thời có thể giữ UI chờ Firebase đồng bộ
-        if (pc.connectionState === "failed") {
-          console.warn(`Kết nối WebRTC tới ${remotePeerId} bị lỗi (có thể cần TURN server).`);
-        }
-      }
-    };
-
-    if (isInitiator) {
-      const offer = await pc.createOffer();
-      offer.sdp = this._tuneOpusLowLatency(offer.sdp);
-      await pc.setLocalDescription(offer);
-      await this.onSendSignal(remotePeerId, {
-        type: "offer",
-        sdp: pc.localDescription.toJSON()
-      });
-    }
-
-    // Giới hạn bitrate video để ưu tiên băng thông cho âm thanh micro
+    // Giới hạn bitrate video camera (350 kbps) để ưu tiên băng thông cho âm thanh micro
     for (const sender of pc.getSenders()) {
       if (sender.track && sender.track.kind === "video") {
         try {
@@ -338,7 +438,77 @@ export class WebRTCMesh {
       }
     }
 
+    // Nếu Chủ phòng đang bật Share Tab Beat sẵn, gắn luôn vào cho người mới vào phòng
+    if (this.screenStream) {
+      this._attachScreenTracksToPeer(remotePeerId, pc);
+    }
+
+    pc.ontrack = (event) => {
+      // Giảm bộ đệm phát âm thanh xuống mức tối thiểu để tiếng mic ít trễ nhất
+      if (event.receiver && "playoutDelayHint" in event.receiver) {
+        try {
+          event.receiver.playoutDelayHint = 0;
+        } catch {}
+      }
+
+      const incoming = (event.streams && event.streams[0]) || new MediaStream([event.track]);
+      let streamMap = this.remotePeerStreams.get(remotePeerId);
+      if (!streamMap) {
+        streamMap = new Map();
+        this.remotePeerStreams.set(remotePeerId, streamMap);
+      }
+
+      let targetStream = streamMap.get(incoming.id);
+      if (!targetStream) {
+        targetStream = new MediaStream();
+        streamMap.set(incoming.id, targetStream);
+      }
+
+      for (const track of incoming.getTracks()) {
+        if (!targetStream.getTracks().some((t) => t.id === track.id)) {
+          targetStream.addTrack(track);
+        }
+      }
+
+      this._routeRemoteStreams(remotePeerId);
+    };
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        this.onSendSignal(remotePeerId, {
+          type: "candidate",
+          candidate: event.candidate.toJSON()
+        });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed") {
+        console.warn(`Kết nối WebRTC tới ${remotePeerId} bị lỗi (có thể cần TURN server).`);
+      }
+    };
+
+    if (isInitiator) {
+      await this._sendOffer(remotePeerId, pc);
+    }
+
     return pc;
+  }
+
+  _routeRemoteStreams(remotePeerId) {
+    const streamMap = this.remotePeerStreams.get(remotePeerId);
+    if (!streamMap) return;
+
+    for (const [streamId, stream] of streamMap.entries()) {
+      if (this.expectedScreenStreamId && streamId === this.expectedScreenStreamId) {
+        this.onRemoteScreenStream?.(remotePeerId, stream);
+      } else {
+        if (stream.getAudioTracks().length > 0) {
+          this._attachAnalyser(remotePeerId, stream);
+        }
+        this.onRemoteStream?.(remotePeerId, stream);
+      }
+    }
   }
 
   /**
@@ -380,6 +550,9 @@ export class WebRTCMesh {
       this.peers.delete(peerId);
     }
     this.pendingCandidates.delete(peerId);
+    this.makingOffer.delete(peerId);
+    this.screenSenders.delete(peerId);
+    this.remotePeerStreams.delete(peerId);
     this.analysers.delete(peerId);
     this.onPeerDisconnected?.(peerId);
   }
@@ -433,6 +606,14 @@ export class WebRTCMesh {
   disconnectAll() {
     clearInterval(this.vadTimer);
     this.vadTimer = null;
+    if (this.screenStream) {
+      for (const track of this.screenStream.getTracks()) {
+        track.onended = null;
+        track.stop();
+      }
+      this.screenStream = null;
+    }
+    this.expectedScreenStreamId = "";
     for (const peerId of Array.from(this.peers.keys())) {
       this._closePeer(peerId);
     }
